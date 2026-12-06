@@ -1,6 +1,8 @@
 const express = require('express');
 const app = express();
-app.use(express.json());
+
+// អានបានទាំង JSON និងអក្សរធម្មតាពី TradingView Any alert()
+app.use(express.text({ type: '*/*' }));
 
 let cachedModel = '';
 
@@ -9,6 +11,20 @@ function escapeHtml(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
+}
+
+function formatTgHtml(str) {
+  return escapeHtml(str)
+    .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
+    .replace(/^\s*\*\s+/gm, '• ');
+}
+
+function getKhTimeString() {
+  const now = new Date();
+  const utc = now.getTime() + now.getTimezoneOffset() * 60000;
+  const kh = new Date(utc + 7 * 3600000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(kh.getHours())}:${pad(kh.getMinutes())}:${pad(kh.getSeconds())} (KH)`;
 }
 
 function getModelVersion(name) {
@@ -58,17 +74,55 @@ app.get('/', (req, res) => {
 
 app.post('/tv-webhook', async (req, res) => {
   try {
-    const {
-      symbol = 'XAUUSD',
-      tf = '15',
-      signal = 'BUY',
-      price = 0,
-      adx = 25,
-      note = ''
-    } = req.body || {};
+    const rawBody = typeof req.body === 'string' ? req.body.trim() : '';
+    let jsonData = null;
+    if (rawBody.startsWith('{')) {
+      try {
+        jsonData = JSON.parse(rawBody);
+      } catch {}
+    }
 
-    if (Number(adx) < 20) {
-      return res.json({ status: 'BLOCKED', reason: 'Sideways Market (ADX < 20)' });
+    const line = '━━━━━━━━━━━━━━━━━━';
+    let headerHtml = '';
+    let signalContext = '';
+
+    if (jsonData) {
+      const {
+        symbol = 'XAUUSD',
+        tf = '15',
+        signal = 'BUY',
+        price = 0,
+        adx = 25,
+        note = ''
+      } = jsonData;
+
+      if (Number(adx) < 20) {
+        return res.json({ status: 'BLOCKED', reason: 'Sideways Market (ADX < 20)' });
+      }
+
+      const isSell = /SELL|SHORT/i.test(String(signal));
+      const sigIcon = isSell ? '🔴' : '🟢';
+
+      headerHtml =
+        `🏆 <b>THONG 12.4 PRO • AI SIGNAL</b>\n` +
+        `${line}\n` +
+        `🟡 <b>គូប្រាក់:</b> <code>${escapeHtml(symbol)} (${escapeHtml(tf)}m)</code>\n` +
+        `${sigIcon} <b>សញ្ញា:</b> <b>${escapeHtml(String(signal).toUpperCase())}</b> @ <code>$${escapeHtml(price)}</code>\n` +
+        `📊 <b>ADX:</b> <code>${escapeHtml(adx)}</code>`;
+
+      signalContext = `TradingView ${symbol} (${tf}m): ${signal} @ $${price}, ADX=${adx}, Note=${note}`;
+    } else {
+      const alertText = rawBody || 'XAUUSD THONG 12.4 Signal';
+      const isSell = /\b(SELL|SHORT)\b/i.test(alertText);
+      const isBuy = /\b(BUY|LONG)\b/i.test(alertText);
+      const sigIcon = isSell && !isBuy ? '🔴' : isBuy ? '🟢' : '⚡';
+
+      headerHtml =
+        `🏆 <b>THONG 12.4 PRO • AI SIGNAL</b>\n` +
+        `${line}\n` +
+        `${sigIcon} <b>សញ្ញា TV:</b> ${escapeHtml(alertText)}`;
+
+      signalContext = `សញ្ញាផ្ទាល់ពី Indicator THONG V12.4 FINAL លើ TradingView:\n${alertText}`;
     }
 
     const geminiKey = (process.env.GEMINI_API_KEY || process.env.Gemini || '').trim();
@@ -79,11 +133,23 @@ app.post('/tv-webhook', async (req, res) => {
     let usedModel = '';
 
     if (geminiKey) {
-      const prompt = `អ្នកជាអ្នកវិភាគមាស XAUUSD ប្រព័ន្ធ THONG 12.4។ វិភាគសញ្ញា TradingView ${symbol} (${tf}m): ${signal} @ $${price}, ADX=${adx}, Note=${note}។ សរសេរជាភាសាខ្មែរខ្លីច្បាស់ ៤ បន្ទាត់:
-1. Grade (A+ / B / SKIP) និងទិសដៅ
-2. ចំណុចរង់ចាំ Pullback / បោស SL
-3. Safe SL
-4. TP1 (ងាយប៉ះ) និង TP2។`;
+      const prompt = `អ្នកជាអ្នកវិភាគមាស XAUUSD ប្រព័ន្ធ THONG 12.4។ វិភាគសញ្ញាខាងក្រោមនេះ៖
+${signalContext}
+
+សូមឆ្លើយជាភាសាខ្មែរខ្លី ស្អាត និងធ្វើតាមទម្រង់ Emoji ខាងក្រោមនេះបេះបិទ (មិនបាច់បន្ថែមបុព្វកថា ឬពាក្យណែនាំផ្សេងទេ)៖
+
+⭐ **Grade:** [A+ / B+ / B / SKIP] | ទិសដៅ: **[BUY ឬ SELL]**
+💡 [ហេតុផលខ្លី ១ បន្ទាត់ និងព្រមានបើផ្សារ Sideways]
+
+🎯 **ចំណុចរង់ចាំ (Pullback / បោស SL):**
+↳ [តម្លៃជាក់ស្តែង ឧ. $3785.00 – $3787.50]
+
+🛡️ **ការពារហានិភ័យ (Safe SL):**
+↳ [តម្លៃជាក់ស្តែង និងចំណាំខ្លី]
+
+💰 **គោលដៅចំណេញ (Take Profit):**
+✅ **TP1:** [តម្លៃងាយប៉ះ]
+🚀 **TP2:** [តម្លៃបន្ទាប់]`;
 
       let models = await getAvailableGeminiModels(geminiKey);
       if (!models.length) {
@@ -122,11 +188,13 @@ app.post('/tv-webhook', async (req, res) => {
     }
 
     if (tgToken && tgChat) {
+      const modelTag = usedModel ? `  |  🤖 <code>${escapeHtml(usedModel)}</code>` : '';
       const msg =
-        `🚨 <b>THONG 12.4 TV ALERT</b>\n` +
-        `📌 ${escapeHtml(symbol)} (${escapeHtml(tf)}m) • <b>${escapeHtml(signal)}</b> @ $${escapeHtml(price)}\n` +
-        `📊 ADX: ${escapeHtml(adx)}${usedModel ? ` • 🤖 ${escapeHtml(usedModel)}` : ''}\n\n` +
-        `${escapeHtml(aiText)}`;
+        `${headerHtml}${modelTag}\n` +
+        `${line}\n` +
+        `${formatTgHtml(aiText)}\n` +
+        `${line}\n` +
+        `⏰ ម៉ោងកម្ពុជា: <code>${getKhTimeString()}</code>`;
 
       const tgRes = await fetch(`https://api.telegram.org/bot${tgToken}/sendMessage`, {
         method: 'POST',
@@ -142,7 +210,7 @@ app.post('/tv-webhook', async (req, res) => {
       if (!tgRes.ok) console.error('Telegram Error:', tgRes);
     }
 
-    res.json({ status: 'OK', model: usedModel, signal, price });
+    res.json({ status: 'OK', model: usedModel, mode: jsonData ? 'JSON' : 'TEXT' });
   } catch (err) {
     console.error('Webhook Error:', err);
     res.status(500).json({ error: err.message });
