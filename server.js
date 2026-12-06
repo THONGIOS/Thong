@@ -2,6 +2,8 @@ const express = require('express');
 const app = express();
 app.use(express.json());
 
+let cachedModel = '';
+
 function escapeHtml(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -9,8 +11,49 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;');
 }
 
+function getModelVersion(name) {
+  const m = name.match(/gemini-(\d+)(?:\.(\d+))?/i);
+  if (!m) return 0;
+  return parseFloat(`${m[1]}.${m[2] || 0}`);
+}
+
+async function getAvailableGeminiModels(apiKey) {
+  if (cachedModel) return [cachedModel];
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+    ).then((r) => r.json());
+
+    if (!Array.isArray(res.models)) return [];
+
+    const badPattern = /tts|image|audio|embedding|live|vision|aqa|gemma|learnlm|robotics|computer-use|veo|imagen/i;
+    const valid = res.models
+      .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map((m) => m.name.replace(/^models\//, ''))
+      .filter((name) => /^gemini-/i.test(name) && !badPattern.test(name));
+
+    valid.sort((a, b) => {
+      const aFlash = /flash/i.test(a) ? 1 : 0;
+      const bFlash = /flash/i.test(b) ? 1 : 0;
+      if (aFlash !== bFlash) return bFlash - aFlash;
+
+      const vDiff = getModelVersion(b) - getModelVersion(a);
+      if (vDiff !== 0) return vDiff;
+
+      const aLite = /lite|preview|exp/i.test(a) ? 1 : 0;
+      const bLite = /lite|preview|exp/i.test(b) ? 1 : 0;
+      return aLite - bLite;
+    });
+
+    return valid.slice(0, 4);
+  } catch (err) {
+    console.error('ListModels Error:', err.message);
+    return [];
+  }
+}
+
 app.get('/', (req, res) => {
-  res.send('✅ THONG 12.4 Webhook Server is Live!');
+  res.send(`✅ THONG 12.4 Webhook Server is Live! (Model: ${cachedModel || 'Auto-Detect'})`);
 });
 
 app.post('/tv-webhook', async (req, res) => {
@@ -33,6 +76,7 @@ app.post('/tv-webhook', async (req, res) => {
     const tgChat = (process.env.TG_CHAT_ID || '').trim();
 
     let aiText = '⚠️ មិនទាន់មាន GEMINI_API_KEY លើ Render ទេ';
+    let usedModel = '';
 
     if (geminiKey) {
       const prompt = `អ្នកជាអ្នកវិភាគមាស XAUUSD ប្រព័ន្ធ THONG 12.4។ វិភាគសញ្ញា TradingView ${symbol} (${tf}m): ${signal} @ $${price}, ADX=${adx}, Note=${note}។ សរសេរជាភាសាខ្មែរខ្លីច្បាស់ ៤ បន្ទាត់:
@@ -41,12 +85,16 @@ app.post('/tv-webhook', async (req, res) => {
 3. Safe SL
 4. TP1 (ងាយប៉ះ) និង TP2។`;
 
-      const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
-      let lastErr = '';
+      let models = await getAvailableGeminiModels(geminiKey);
+      if (!models.length) {
+        cachedModel = '';
+        models = ['gemini-2.5-flash'];
+      }
 
+      let lastErr = '';
       for (const model of models) {
         const gRes = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiKey)}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -57,11 +105,14 @@ app.post('/tv-webhook', async (req, res) => {
         const txt = gRes?.candidates?.[0]?.content?.parts?.[0]?.text;
         if (txt) {
           aiText = txt.trim();
+          usedModel = model;
+          cachedModel = model;
           lastErr = '';
           break;
         } else {
-          lastErr = gRes?.error?.message || JSON.stringify(gRes);
-          console.error(`Gemini (${model}) Error:`, lastErr);
+          lastErr = `[${model}] ${gRes?.error?.message || JSON.stringify(gRes)}`;
+          console.error('Gemini Error:', lastErr);
+          if (model === cachedModel) cachedModel = '';
         }
       }
 
@@ -74,7 +125,7 @@ app.post('/tv-webhook', async (req, res) => {
       const msg =
         `🚨 <b>THONG 12.4 TV ALERT</b>\n` +
         `📌 ${escapeHtml(symbol)} (${escapeHtml(tf)}m) • <b>${escapeHtml(signal)}</b> @ $${escapeHtml(price)}\n` +
-        `📊 ADX: ${escapeHtml(adx)}\n\n` +
+        `📊 ADX: ${escapeHtml(adx)}${usedModel ? ` • 🤖 ${escapeHtml(usedModel)}` : ''}\n\n` +
         `${escapeHtml(aiText)}`;
 
       const tgRes = await fetch(`https://api.telegram.org/bot${tgToken}/sendMessage`, {
@@ -83,14 +134,15 @@ app.post('/tv-webhook', async (req, res) => {
         body: JSON.stringify({
           chat_id: tgChat,
           text: msg,
-          parse_mode: 'HTML'
+          parse_mode: 'HTML',
+          disable_web_page_preview: true
         })
       }).then((r) => r.json());
 
       if (!tgRes.ok) console.error('Telegram Error:', tgRes);
     }
 
-    res.json({ status: 'OK', signal, price, aiPreview: aiText.slice(0, 120) });
+    res.json({ status: 'OK', model: usedModel, signal, price });
   } catch (err) {
     console.error('Webhook Error:', err);
     res.status(500).json({ error: err.message });
